@@ -1,0 +1,179 @@
+<!DOCTYPE HTML>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <title>Firmware upgrade</title>
+    <link rel="stylesheet" href="style.css">
+    <style>
+    #m,
+    #hidden-get {
+        display: none;
+    }
+    .progress-bar-ctn {
+        position: relative;
+    }
+    .progress-bar-outer {
+        display: inline-block;
+        width: 400px;
+        height: 10px;
+        background-color: #e6e6e6;
+    }
+    .progress-bar-inner {
+        display: inline-block;
+        height: 10px;
+        background-color: #4ACBD6;
+        position: absolute;
+    }
+    .progress-bar-rate {}
+    .part-title { font-weight: bold; margin: 12px 0 6px; }
+    .parts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .part { border: 2px solid #ccc; border-radius: 6px; padding: 8px 10px; cursor: pointer; background: #fafafa; }
+    .part:hover { border-color: #4ACBD6; }
+    .part.sel { border-color: #4ACBD6; background: #e8fafb; }
+    .part .pn { display: block; font-weight: bold; font-size: 14px; }
+    .part .pm { display: block; font-family: monospace; font-size: 12px; color: #555; }
+    .part .pd { display: block; font-size: 11px; color: #888; }
+    .part[data-part="bootloader"] .pn { color: #c0392b; }
+    </style>
+</head>
+
+<body>
+    <div id="m">
+        <h1>Firmware Upgrade</h1>
+        <p>Select target partition, choose the image file, then click Upgrade.</p>
+        <iframe id="invisible-iframe" name="invisible-iframe" style="display: none"></iframe>
+        <form method="get" id="hidden-get" action="result.html"></form>
+        <form id="upform" method="post" target="invisible-iframe" onsubmit="upload()" enctype="multipart/form-data" action="/upload.cgi">
+            <div class="part-title">Target partition (click to select):</div>
+            <div class="parts" id="parts">
+                <div class="part" data-part="bootloader"><span class="pn">bootloader</span><span class="pm">mtd0 @ 0x0000000 &middot; 512K</span><span class="pd">BL2+FIP &mdash; DANGER, full erase</span></div>
+                <div class="part" data-part="chainloader"><span class="pn">chainloader</span><span class="pm">mtd2 @ 0x00C0000 &middot; 1M</span><span class="pd">web loader, HDR2+FIT</span></div>
+                <div class="part sel" data-part="kernel"><span class="pn">kernel</span><span class="pm">mtd3 @ 0x01C0000 &middot; 4.5M</span><span class="pd">Linux FIT image</span></div>
+                <div class="part" data-part="rootfs"><span class="pn">rootfs</span><span class="pm">mtd4 @ 0x0640000 &middot; 36M</span><span class="pd">raw squashfs</span></div>
+                <div class="part" data-part="reserve"><span class="pn">reserve</span><span class="pm">mtd5 @ 0x2A40000 &middot; 5M</span><span class="pd">UBI config (survives flash)</span></div>
+                <div class="part" data-part="bosa"><span class="pn">bosa</span><span class="pm">mtd6 @ 0x2F40000 &middot; 256K</span><span class="pd">vendor data</span></div>
+                <div class="part" data-part="ri"><span class="pn">ri</span><span class="pm">mtd7 @ 0x2F80000 &middot; 256K</span><span class="pd">vendor calibration</span></div>
+                <div class="part" data-part="rootfs_data"><span class="pn">rootfs_data</span><span class="pm">mtd8 @ 0x2FC0000 &middot; 187M</span><span class="pd">UBI overlay / data</span></div>
+            </div>
+            <input type="hidden" id="part" value="kernel">  <!-- 2026-11-29: no name= -> not posted; uIP would treat first multipart field as file data -->
+            <br>
+            <input onclick="return change()" id="submit-file" type="file" name="firmware">
+            <input onclick="return check()" disabled="true" id="submit-btn" type="submit" value="Upgrade">
+        </form>
+        <div id="progress-bar-ctn" class="progress-bar-ctn">
+            <div id="progress-bar-outer" class="progress-bar-outer">
+                <div id="progress-bar-inner" class="progress-bar-inner"></div>
+            </div>
+            <span id="progress-bar-rate" class="progress-bar-rate">0</span>%
+        </div>
+        <div class="i w">
+            <strong>Tips:</strong>
+            <ul>
+                <li>Do NOT power off your device during the upgrade.</li>
+                <li>Make sure the firmware file you choose is correct.</li>
+            </ul>
+        </div>
+    </div>
+</body>
+<script>
+var updateTimer;
+
+function progressStart(options) {
+    options = options || {};
+    var updateInterval = options.updateInterval || 1000;
+    var rate = options.rate !== undefined ? options.rate : parseInt(document.getElementById("progress-bar-rate").innerHTML);
+    document.getElementById("progress-bar-rate").innerHTML = rate;
+    clearTimeout(updateTimer);
+    updateTimer = setTimeout(function() {
+        var rateNew = rate + 1;
+        rateNew = rateNew > 100 ? 100 : rateNew;
+
+        var widthOuter = document.getElementById("progress-bar-outer").offsetWidth;
+        var widthInner = rateNew / 100 * widthOuter;
+        document.getElementById("progress-bar-inner").style.width = widthInner + "px";
+        document.getElementById("progress-bar-rate").innerHTML = rateNew
+        options.rate = rateNew;
+        if (rateNew >= 100) {
+            if (options.finish) {
+                options.finish.call();
+            }
+        } else {
+            progressStart(options);
+        }
+    }, updateInterval);
+
+}
+
+function change() {
+    document.getElementById("submit-btn").disabled = false;
+    return true;
+}
+
+function check() {
+    var part = document.getElementById("part").value;
+    if (part == "bootloader") {
+        if (!window.confirm("DANGER: Writing mtd0 bootloader. A bad image or power loss will BRICK the device. Continue?")) {
+            return false;
+        }
+    }
+    if(document.getElementById("submit-file").value == null || document.getElementById("submit-file").value == "")
+    {
+        document.getElementById("submit-btn").disabled = true;
+        return false; 
+    }
+    else
+    {
+        document.getElementById("submit-btn").disabled = false;
+        return true;
+    }
+    
+}
+
+function upload(options) {
+    var part = document.getElementById("part").value;
+    document.getElementById("upform").action = "/upload.cgi?part=" + encodeURIComponent(part);
+    progressStart({
+        rate: 0,
+        updateInterval: 150 / 100 * 1000
+    });
+
+}
+
+function uploadDone() {
+    progressStart({
+        updateInterval: 1,
+        finish: function() {
+            document.getElementById("hidden-get").submit();
+        }
+    });
+}
+
+window.onload = function() {
+    document.getElementById("m").style.display = "block";
+    var cards = document.querySelectorAll(".part");
+    for (var i = 0; i < cards.length; i++) {
+        cards[i].onclick = function() {
+            for (var j = 0; j < cards.length; j++) cards[j].className = "part";
+            this.className = "part sel";
+            document.getElementById("part").value = this.getAttribute("data-part");
+        };
+    }
+    var iframe = document.getElementById("invisible-iframe");
+    if (iframe.addEventListener) {
+		iframe.addEventListener("load", function() {
+    		uploadDone();
+		});
+    } else if (iframe.attachEvent) {
+        iframe.attachEvent("onload", function() {
+            uploadDone();
+        });
+    } else  {
+    	iframe.onload = function() {
+	    	uploadDone();
+	    };
+    }
+}
+</script>
+
+</html>
