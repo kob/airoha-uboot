@@ -53,6 +53,8 @@ python3 tmp/mtdnl/build-chainloader-fit-md.py
    `partition 'data' is not writable by web flasher`.
 2. Selected partition card uses a green background (`#B9F6C8`).
 3. Version stamp bumped to v4 in the FIT root description and output filename.
+4. Upgrade result is shown inline below the progress bar (blue/bold for success,
+   red/bold for failure) instead of replacing the page with success.html/fail.html.
 
 ## Status
 

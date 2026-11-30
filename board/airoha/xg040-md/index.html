@@ -6,8 +6,7 @@
     <title>Firmware upgrade</title>
     <link rel="stylesheet" href="style.css">
     <style>
-    #m,
-    #hidden-get {
+    #m {
         display: none;
     }
     .progress-bar-ctn {
@@ -26,6 +25,9 @@
         position: absolute;
     }
     .progress-bar-rate {}
+    #flash-result { margin-top: 12px; min-height: 28px; }
+    #flash-result.ok { color: #1565C0; font-weight: bold; font-size: 22px; }
+    #flash-result.bad { color: #D32F2F; font-weight: bold; font-size: 22px; }
     .part-title { font-weight: bold; margin: 12px 0 6px; }
     .parts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
     .part { border: 2px solid #ccc; border-radius: 6px; padding: 8px 10px; cursor: pointer; background: #fafafa; }
@@ -43,7 +45,6 @@
         <h1>Firmware Upgrade</h1>
         <p>Select target partition, choose the image file, then click Upgrade.</p>
         <iframe id="invisible-iframe" name="invisible-iframe" style="display: none"></iframe>
-        <form method="get" id="hidden-get" action="result.html"></form>
         <form id="upform" method="post" target="invisible-iframe" onsubmit="upload()" enctype="multipart/form-data" action="/upload.cgi">
             <div class="part-title">Target partition (click to select):</div>
             <div class="parts" id="parts">
@@ -65,6 +66,7 @@
             </div>
             <span id="progress-bar-rate" class="progress-bar-rate">0</span>%
         </div>
+        <div id="flash-result"></div>
         <div class="i w">
             <strong>Tips:</strong>
             <ul>
@@ -76,6 +78,7 @@
 </body>
 <script>
 var updateTimer;
+var uploadActive = false;
 
 function progressStart(options) {
     options = options || {};
@@ -131,6 +134,10 @@ function check() {
 function upload(options) {
     var part = document.getElementById("part").value;
     document.getElementById("upform").action = "/upload.cgi?part=" + encodeURIComponent(part);
+    var result = document.getElementById("flash-result");
+    result.className = "";
+    result.innerHTML = "";
+    uploadActive = true;
     progressStart({
         rate: 0,
         updateInterval: 150 / 100 * 1000
@@ -139,12 +146,34 @@ function upload(options) {
 }
 
 function uploadDone() {
-    progressStart({
-        updateInterval: 1,
-        finish: function() {
-            document.getElementById("hidden-get").submit();
-        }
-    });
+    if (!uploadActive) return;
+    var doc = null;
+    try {
+        doc = document.getElementById("invisible-iframe").contentDocument;
+    } catch (e) {}
+    var text = "";
+    if (doc) {
+        text = ((doc.title || "") + " " +
+                (doc.body ? (doc.body.innerText || doc.body.textContent || "") : "")).toLowerCase();
+    }
+    var ok = text.indexOf("success") >= 0;
+    var failed = text.indexOf("fail") >= 0;
+    if (!ok && !failed) return;
+
+    uploadActive = false;
+    clearTimeout(updateTimer);
+    document.getElementById("progress-bar-inner").style.width =
+        document.getElementById("progress-bar-outer").offsetWidth + "px";
+    document.getElementById("progress-bar-rate").innerHTML = "100";
+
+    var result = document.getElementById("flash-result");
+    if (ok) {
+        result.className = "ok";
+        result.innerHTML = "Upgrade successful";
+    } else {
+        result.className = "bad";
+        result.innerHTML = "Upgrade failed";
+    }
 }
 
 window.onload = function() {
