@@ -777,11 +777,13 @@ void ecnt_ImageUpgrade(int fw_type)
  * that partition holds the UBI volumes, so the image goes in verbatim).
  */
 /*
- * v3 chainloader layout (2026-11-27):
- *   mtd2 chainloader @0x0C0000 size 0x100000  -> FIT-wrapped U-Boot (web)
- *   mtd3 kernel      @0x1C0000 size 0x480000  -> HDR2+FIT Linux image
- *   mtd4 rootfs      @0x640000 size 0x2400000 -> rootfs image
- * reserve(mtd5) and rootfs_data(mtd8) are NEVER written by the web flasher.
+ * MD v4 chainloader layout (2026-11-30, 6 MTD partitions):
+ *   mtd0 bootloader  @0x0000000 size 0x80000   -> stock U-Boot (do not touch)
+ *   mtd1 romfile     @0x0080000 size 0x40000
+ *   mtd2 chainloader @0x00C0000 size 0x100000  -> FIT-wrapped U-Boot (web)
+ *   mtd3 kernel      @0x01C0000 size 0x600000  -> HDR2+FIT Linux image
+ *   mtd4 rootfs      @0x07C0000 size 0x2800000 -> bare squashfs
+ *   mtd5 data        @0x2FC0000 size 0xBBE0000 -> one UBI container (4 volumes)
  *
  * Write one whole partition by name.  flash_op()'s 2nd arg is the offset
  * WITHIN the partition, so a full-partition image starts at 0.
@@ -789,7 +791,7 @@ void ecnt_ImageUpgrade(int fw_type)
 int upgrade_firmware_part(const char *part, uint8_t *pFirmwareAddr, uint32_t firmwareLength)
 {
 	int i;
-	static const char *allow[] = {"bootloader", "chainloader", "kernel", "rootfs", "reserve", "bosa", "ri", "rootfs_data", NULL};
+	static const char *allow[] = {"bootloader", "chainloader", "kernel", "rootfs", "data", "reserve", "bosa", "ri", "rootfs_data", NULL};
 	int allowed = 0;
 
 	if ((NULL == pFirmwareAddr) || (0 == firmwareLength) || (NULL == part))
