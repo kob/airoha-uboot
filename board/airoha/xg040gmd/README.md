@@ -1,4 +1,7 @@
-# XG040 MD (AN7581) chainloader v4
+# XG040 GMD (AN7581) chainloader v4
+
+规范板级名：**`xg040gmd`**（MD 线）；MF 线 = `xg040gmf`，5855f 线 = `fh5855f`。
+三线各自一个板级目录，互不覆盖。
 
 Layered boot for XG-040G-MD. The stock signed bootloader in mtd0 is **never
 modified**; its stock bootcmd (`flash imgread c0000 2048;bootm`) loads our

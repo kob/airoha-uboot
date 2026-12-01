@@ -1,4 +1,7 @@
-# XG040 5855f (AN7581, 6.6.23) chainloader v3 — 静态件交付
+# FH5855F (AN7581, 6.6.23) chainloader v3 — 静态件交付
+
+> 规范板级名：**`fh5855f`**（5855f 线）；MF 线 = `xg040gmf`，MD 线 = `xg040gmd`。
+> 三线各自一个板级目录，互不覆盖。
 
 > 2026-11-30 ｜ 状态：**编译 + 静态自检全绿，未真机验证，未刷机**
 > 本件含三件套：mtd2 chainloader + mtd3 Linux 6.6.23 标准 FIT + mtd4 rootfs，配套 v3 重排分区。
