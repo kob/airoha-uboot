@@ -74,6 +74,10 @@
 
 DECLARE_GLOBAL_DATA_PTR;
 
+#if defined(CONFIG_OPEN_IMAGE) && !defined(TCSUPPORT_BOARD_SELECT)
+int ecnt_chainloader_serdes_env(void);
+#endif
+
 ulong monitor_flash_len;
 
 extern bool is_emmc(void);
@@ -1000,6 +1004,12 @@ static init_fnc_t init_sequence_r[] = {
 #endif
 #ifdef TCSUPPORT_BOARD_SELECT
 	init_arht_rfb,
+#elif defined(CONFIG_OPEN_IMAGE)
+	/*
+	 * chainloader: same job as init_arht_rfb() - seed rfb_cfg and split it
+	 * into serdes_* env before initr_net/eth_initialize uses serdes_pon.
+	 */
+	ecnt_chainloader_serdes_env,
 #endif
 #ifdef CONFIG_CMD_NET
 	INIT_FUNC_WATCHDOG_RESET

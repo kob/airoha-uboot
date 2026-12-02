@@ -18,7 +18,7 @@
 #define BOOTARGS_STR_MAX_LEN      2048
 extern void resetSwMAC3262(void);
 
-#ifdef TCSUPPORT_BOARD_SELECT
+#if defined(TCSUPPORT_BOARD_SELECT) || defined(CONFIG_OPEN_IMAGE)
 #include <linux/string.h>
 #endif
 
@@ -125,7 +125,12 @@ char *mi_conf[] = {"sdram_conf",
 					"hybrid",
 					"olt_mode"};
 
-#ifdef TCSUPPORT_XPON_HAL_API
+/*
+ * rfb_cfg by chip id.  The vendor bootloader reads rfb_cfg from the factory
+ * environment (rfb_defult) and then overrides it here for AN7583CT/DT.
+ * Keep this helper out of TCSUPPORT_XPON_HAL_API: the OPEN_IMAGE
+ * (chainloader) build needs it too, see ecnt_chainloader_serdes_env().
+ */
 static void revise_serdes_by_chipid_7583(void)
 {
 	if(isAN7583CT) {
@@ -134,7 +139,62 @@ static void revise_serdes_by_chipid_7583(void)
 		env_set("rfb_cfg", "000,112,005,005,000,aaa,bbb");
 	}
 }
-#endif
+
+#ifdef CONFIG_OPEN_IMAGE
+/*
+ * Seed rfb_cfg when the environment does not carry a usable one.
+ * Returns 0 when rfb_cfg is usable afterwards, -1 when this chip has no
+ * built-in default (AN7581 boards: their serdes config comes from the DTB,
+ * so leave the environment untouched and keep the old behaviour).
+ */
+int ecnt_seed_rfb_cfg(void)
+{
+	const char *cfg = env_get("rfb_cfg");
+
+	if (cfg && strlen(cfg) >= 5)
+		return 0;
+
+	if (isAN7583CT || isAN7583DT) {
+		revise_serdes_by_chipid_7583();
+		return 0;
+	}
+
+	return -1;
+}
+
+/*
+ * Chainloader replacement for board_r.c:init_arht_rfb() (that one is only
+ * built with TCSUPPORT_BOARD_SELECT, which this tree never defines).
+ * Splits rfb_cfg into the serdes_* env vars so that the PON serdes is
+ * initialised exactly like the vendor bootloader does it.
+ * Never fails: a missing default must not abort the boot.
+ */
+int ecnt_chainloader_serdes_env(void)
+{
+	static const char * const names[] = {
+		"serdes_pon", "serdes_ethernet", "serdes_wifi1",
+		"serdes_wifi2", "serdes_usb1",
+	};
+	char buf[64];
+	char *tok, *p;
+	int i;
+
+	if (ecnt_seed_rfb_cfg())
+		return 0;
+
+	snprintf(buf, sizeof(buf), "%s", env_get("rfb_cfg"));
+	p = buf;
+	for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+		tok = strsep(&p, ",");
+		if (!tok)
+			break;
+		env_set(names[i], tok);
+		printf("%s=%s\n", names[i], tok);
+	}
+
+	return 0;
+}
+#endif /* CONFIG_OPEN_IMAGE */
 
 static void set_bootflag_env(unsigned int bootflag) {
     if(bootflag == 0) {
@@ -562,10 +622,12 @@ int bootargs_init(unsigned int bootflag)
 #ifdef TCSUPPORT_DM_VERITY
     set_dm_verity_env();
 #endif
-#ifdef TCSUPPORT_XPON_HAL_API
-    revise_serdes_by_chipid_7583();
-#endif
 #endif /*CONFIG_OPEN_IMAGE*/
+    /*
+     * Also applies under CONFIG_OPEN_IMAGE: a manually invoked bargsenv has
+     * to produce the same serdes parameters as the vendor bootloader.
+     */
+    revise_serdes_by_chipid_7583();
  
     if(parse_env_config(var)) {
         return -1;
