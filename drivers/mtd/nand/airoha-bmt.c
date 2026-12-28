@@ -270,7 +270,11 @@ static void variable_setup(void) {
 	}
 	bmt_blks = total_blks - last_blk; 
 	system_blks = total_blks - bmt_blks;
-	bmtd.mtd->size = (total_blks -  total_blks * MAX_BMT_PERCENT) * bmtd.mtd->erasesize;
+	/* 2026-12-21 fix: expose full system area so data partition is not
+	 * truncated. Hardcoded 1/8 shrinks mtd->size to 0xE000000 and cuts
+	 * data (0x2fc0000+0xbbe0000) to 1410 PEB, leaving stale UBI headers
+	 * at tail -> kernel "bad image sequence number in PEB 1410". */
+	bmtd.mtd->size = system_blks * bmtd.mtd->erasesize;
 }
 
 
@@ -394,7 +398,7 @@ static void reconstruct_from_oob(void) {
 
 static bool remap_block(u16 block , u16 mapped_block, int copy_len) {
 		int i;
-	u16 new_block ;
+	int new_block ; /* 2026-12-22 bmterase-retry: was u16, -1 wrap missed */
 	int retry_count = 10;
 
 retry:
@@ -413,7 +417,8 @@ retry:
 	}
 	bool mapped_already_in_bmt = false;
 	for (i=0; i < bmt.header.size; i++)
-		if (bmt.table[i].from == block) {
+		if (bmt.table[i].from == block ||
+		    bmt.table[i].to == mapped_block) { /* 2026-12-22 bmterase-retry: re-remap updates entry */
 			bmt.table[i].to = new_block;
 			mapped_already_in_bmt = true;
 			break;

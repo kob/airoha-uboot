@@ -51,6 +51,7 @@ struct httpd_state {
 #endif
   char filename[20];
   char state;
+  char part_name[32];   /* 2026-12-21 partfix: per-connection target from ?part= */
   struct httpd_fs_file file;
   int len;
   char *scriptptr;

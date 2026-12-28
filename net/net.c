@@ -1839,6 +1839,19 @@ void NetReceiveHttpd(volatile uchar *inpkt, int len)
 	}
 }
 
+/* uIP app dispatcher: port 23 = telnetd, everything else = httpd */
+void telnetd_appcall(void);
+void httpd_appcall(void);
+void uip_app_dispatch(void)
+{
+	if (uip_conn->lport == HTONS(23))
+		telnetd_appcall();
+	else
+		httpd_appcall();
+}
+
+extern void httpd_flash_pending(void);
+
 int NetLoopHttpd(void)
 {
 	int ret = -1;
@@ -1903,12 +1916,14 @@ int NetLoopHttpd(void)
 	}
 
 	httpd_init();
+	telnetd_init();
 
 	while(1)
 	{
 		int i;
 
 		eth_rx();
+		httpd_flash_pending();   /* logfix5: run pending flash after uIP ACKed last upload packet */
 
 		if (timer_expired(&periodic_timer))
 		{

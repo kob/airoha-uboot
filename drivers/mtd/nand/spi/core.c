@@ -1252,7 +1252,10 @@ static int spinand_probe(struct udevice *dev)
 		return ret;
 
 #if defined(CONFIG_UBOOT_ARHT)
-	#ifdef UBOOT_ARHT_BMT
+	/* 2026-12-21: enable BMT attach so web flasher maps bad blocks the
+	 * same way as the 6.6.23 kernel (airoha,bmt). Without this the mtd
+	 * ops stay raw 1:1 and 'data' UBI layout corrupts with a bad block. */
+	#ifdef CONFIG_AIROHA_BMT
 		mtk_bmt_attach(mtd); // airoha-bmt
 	#endif
 #endif

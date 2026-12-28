@@ -252,9 +252,19 @@ mtk_bmt_mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
 		mapped_instr.addr = (loff_t)block << bmtd.blk_shift;
 		ret = bmtd._erase(mtd, &mapped_instr);
 		if (ret) {
-			if (mtk_bmt_remap_block(orig_block, block, 0) &&
-			    retry_count++ < 10)
-				continue;
+			/* 2026-12-22 bmterase-retry: airoha remap_block() returns false on
+			 * success AND failure, so the old `if (remap && retry++) continue`
+			 * never retried.  Remap, check the mapping really moved to a
+			 * spare block, and retry this logical block up to 10 times. */
+			int new_block;
+			if (retry_count++ < 10) {
+				mtk_bmt_remap_block(orig_block, block, 0);
+				new_block = bmtd.ops->get_mapping_block(orig_block);
+				if (new_block >= 0 && new_block != block)
+					continue;
+			}
+			printk("mtk_bmt_erase: block %u failed (%d) after %d retries\n",
+			       orig_block, ret, retry_count);
 			instr->fail_addr = start_addr;
 			break;
 		}

@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/libfdt.h>
 #include <linux/mtd/mtd.h>
+#include <linux/mtd/nand.h>
 #include <linux/sizes.h>
 #include <mmc.h>
 #include <env.h>
@@ -89,6 +90,219 @@ int init_image_parameter(void)
 	return 0;
 }
 
+/*
+ * ------------------------------------------------------------------
+ * NAND logical-block (BMT-shift) aware flash helpers (2026-12-18)
+ *
+ * The kernel SPI-NAND driver's BMT maps logical block L to the L-th
+ * good physical block of the whole flash: every logical block after a
+ * bad physical block is shifted by one physical block.  U-Boot's mtd
+ * partitions address physical blocks directly, so:
+ *   - a raw one-shot erase of a partition containing a bad block fails;
+ *   - a raw erase/write of N blocks only touches N physical slots and
+ *     misses the trailing physical block(s) the kernel maps to the end
+ *     of the partition (stale UBI headers survive there -> ubi_attach
+ *     "bad image sequence number");
+ *   - raw write programs the whole image including 0xFF padding.
+ *
+ * These helpers mirror the kernel mapping:
+ *   - erase every logical block of the partition (including shifted
+ *     tail blocks that live past the raw partition end);
+ *   - program only non-0xFF pages, each at its logical (shifted)
+ *     physical position; all-0xFF pages are left erased.
+ * ------------------------------------------------------------------
+ */
+static struct mtd_info *nand_mtd_root(struct mtd_info *mtd)
+{
+	while (mtd->parent)
+		mtd = mtd->parent;
+	return mtd;
+}
+
+static u64 nand_mtd_abs_off(struct mtd_info *mtd)
+{
+	u64 off = 0;
+
+	while (mtd) {
+		off += mtd->offset;
+		mtd = mtd->parent;
+	}
+	return off;
+}
+
+/* Build logical-block -> physical-block map for blocks
+ * [start_blk, start_blk + nblk) of @part using the whole-flash
+ * good-block sequence (same rule as the kernel BMT). */
+static int nand_build_blkmap(struct mtd_info *part, u32 start_blk, u32 nblk,
+			     struct mtd_info **master_out, u32 **map_out)
+{
+	struct mtd_info *master = nand_mtd_root(part);
+	u64 abs = nand_mtd_abs_off(part);
+	u32 e = master->erasesize;
+	u32 total, first_logical, i = 0, p, good = 0;
+	u32 *map;
+	int bad;
+
+	if (!e || (abs % e) || (part->size % e) || !nblk)
+		return -1;
+
+	total = (u32)(master->size / e);
+	first_logical = (u32)(abs / e) + start_blk;
+	if (first_logical + nblk > total)
+		return -1;
+
+	map = malloc(nblk * sizeof(*map));
+	if (!map)
+		return -1;
+
+	for (p = 0; p < total && i < nblk; p++) {
+		bad = mtd_block_isbad(master, (u64)p * e);
+		if (bad < 0) {
+			free(map);
+			return -1;
+		}
+		if (bad)
+			continue;
+		if (good >= first_logical)
+			map[i++] = p;
+		good++;
+	}
+
+	if (i != nblk) {
+		free(map);
+		return -1;
+	}
+	*master_out = master;
+	*map_out = map;
+	return 0;
+}
+
+static int nand_erase_logical(struct mtd_info *part, u32 start_blk, u32 nblk)
+{
+	struct mtd_info *master;
+	u32 *map, i;
+	int ret = 0;
+
+	if (nand_build_blkmap(part, start_blk, nblk, &master, &map))
+		return -1;
+
+	printf("nand erase: %u logical blocks -> phys %u..%u (erase size 0x%x)\n",
+	       nblk, map[0], map[nblk - 1], master->erasesize);
+
+	for (i = 0; i < nblk; i++) {
+		struct erase_info ei;
+
+		memset(&ei, 0, sizeof(ei));
+		ei.mtd = master;
+		ei.addr = (u64)map[i] * master->erasesize;
+		ei.len = master->erasesize;
+		ret = mtd_erase(master, &ei);
+		if (ret) {
+			printf("nand erase failed at phys block %u (logical %u)\n",
+			       map[i], start_blk + i);
+			break;
+		}
+	}
+	free(map);
+	return ret;
+}
+
+static int nand_write_sparse(struct mtd_info *part, u32 start_blk, u32 nblk,
+			     unsigned long memaddr, unsigned long size)
+{
+	struct mtd_info *master;
+	u32 *map, e, ws, i;
+	const unsigned char *src = (const unsigned char *)memaddr;
+	unsigned long written = 0, skipped = 0, verified = 0, verify_fail = 0;
+	int ret = 0;
+
+	if (nand_build_blkmap(part, start_blk, nblk, &master, &map))
+		return -1;
+
+	e = master->erasesize;
+	ws = master->writesize;
+
+	for (i = 0; i < nblk && (u64)i * e < size; i++) {
+		u64 blk_img_off = (u64)i * e;
+		u64 phys = (u64)map[i] * e;
+		u32 poff;
+
+		for (poff = 0; poff < e; poff += ws) {
+			u64 off = blk_img_off + poff;
+			const unsigned char *pg;
+			u32 plen, k;
+			size_t retlen = 0;
+			u8 *tmp = NULL;
+
+			if (off >= size)
+				break;
+
+			plen = (ws < (size - off)) ? ws : (u32)(size - off);
+			pg = src + off;
+
+			for (k = 0; k < plen; k++) {
+				if (pg[k] != 0xFF)
+					break;
+			}
+			if (k == plen) {
+				skipped++;
+				continue;
+			}
+
+			if (plen < ws) {
+				tmp = malloc(ws);
+				if (!tmp) {
+					ret = -1;
+					goto out;
+				}
+				memset(tmp, 0xFF, ws);
+				memcpy(tmp, pg, plen);
+				pg = tmp;
+			}
+
+			ret = mtd_write(master, phys + poff, ws, &retlen, pg);
+			if (ret) {
+				if (tmp) free(tmp);
+				printf("nand write failed at phys 0x%llx (logical %u)\n",
+				       (unsigned long long)(phys + poff),
+				       start_blk + i);
+				goto out;
+			}
+			/* 2026-12-21: read back every programmed page to prove data landed */
+			{
+				u8 *rb = malloc(ws);
+				size_t rdlen = 0;
+				if (!rb) {
+					if (tmp) free(tmp);
+					ret = -1;
+					goto out;
+				}
+				memset(rb, 0, ws);
+				if (mtd_read(master, phys + poff, ws, &rdlen, rb) ||
+				    rdlen != ws || memcmp(rb, pg, ws)) {
+					printf("nand verify FAIL at phys 0x%llx (logical %u)\n",
+					       (unsigned long long)(phys + poff),
+					       start_blk + i);
+					verify_fail++;
+				} else {
+					verified++;
+				}
+				free(rb);
+			}
+			if (tmp)
+				free(tmp);
+			written++;
+		}
+	}
+out:
+	printf("nand sparse write: %lu page(s) written, %lu empty page(s) skipped\n",
+	       written, skipped);
+	printf("nand verify: %lu/%lu page(s) read back OK, %lu FAIL\n",
+	       verified, written, verify_fail);
+	free(map);
+	return ret;
+}
+
 static int flash_op(unsigned long mmcaddr, unsigned long mtdaddr, unsigned long size, const char* mtd_dev, unsigned long memaddr)
 {
 	struct mmc *mmc;
@@ -97,59 +311,142 @@ static int flash_op(unsigned long mmcaddr, unsigned long mtdaddr, unsigned long 
 	struct mtd_info *mtd;
 	struct erase_info ei;
 	size_t ret_len = 0;
-		
-	if(is_emmc()) 
+	unsigned long total_erase, total_write;
+	u32 e_size, w_size, e_total, e_done, w_total, w_done;
+	u32 erase_every, write_every;
+	ulong t0;
+	unsigned long waddr;
+	size_t wlen;
+	static char ff_buf[4096];
+	memset(ff_buf, 0xff, sizeof(ff_buf));
+
+	if(is_emmc())
 	{
 		mmc = __init_mmc_device(0, false, MMC_MODES_END);
-		if(mmc_getwp(mmc) == 1) 
+		if(mmc_getwp(mmc) == 1)
 		{
 			printf("Error: card is write protected!\n");
 			return -1;
 		}
 		blk = mmcaddr / mmc->read_bl_len;
 		cnt = (mmcaddr + size) / mmc->read_bl_len;
-		if(((mmcaddr + size) % mmc->read_bl_len) != 0) 
-		{
+		if(((mmcaddr + size) % mmc->read_bl_len) != 0)
 			cnt++;
-		}
 		cnt -= blk;
-
 		printf("MMC write: dev # %d, block # %d, count %d ...\n", 0, blk, cnt);
 		n = blk_dwrite(mmc_get_blk_desc(mmc), blk, cnt, (const void *)memaddr);
 		printf("%d blocks written: %s\n", n, (n == cnt) ? "OK" : "ERROR");
 		if (n != cnt)
 			return -1;
 	}
-	else 
+	else
 	{
-		if(setup_mtd_device(&mtd, mtd_dev)) 
+		if(setup_mtd_device(&mtd, mtd_dev))
 		{
 			printf("ERROR: Invalid U-Boot partition!\n");
 			return -1;
 		}
-		/* 2026-11-29 web flasher: HTTP multipart over-counts file size by
-		 * trailing boundary (kernel 0x480000 arrives as 0x4800B2). Clamp to
-		 * partition so erase/write never overrun; surplus = boundary junk. */
 		if (size > (unsigned long)(mtd->size - mtdaddr)) {
 			printf("mtd clamp: size 0x%lx -> %s avail 0x%lx\n",
 			       (unsigned long)size, mtd_dev, (unsigned long)(mtd->size - mtdaddr));
 			size = (unsigned long)(mtd->size - mtdaddr);
 		}
-		ei.mtd = mtd;
-		ei.addr = mtdaddr;
-		ei.len = size;
-		m = mtd_erase(mtd, &ei);
-		printf("mtd erase: partition=%s, addr=0x%x, len=0x%x %s\n", mtd_dev, (unsigned int)mtdaddr, (unsigned int)size, ((m)? "ERROR": "OK"));
-		if(m)
-			return -1;
 
-		printf("mtd write: src=0x%lx, len=0x%lx, dst=0x%lx %s\n", (unsigned long)memaddr, (unsigned long)size, (unsigned long)mtdaddr, ((m)? "ERROR": "OK"));
-		m = mtd_write(mtd, mtdaddr, size, &ret_len, (char *)memaddr);
-		if(m)
-			return -1;
+		e_size = mtd->erasesize;
+		w_size = mtd->writesize;
+		total_erase = (unsigned long)(mtd->size - mtdaddr);
+		total_write = size;
+		e_total = (u32)(total_erase / e_size);
+		/* Round up: SPI NAND writes whole pages.  Truncating the last
+		 * partial page cuts off the tail of a FIT's dt_strings block
+		 * (observed: 'Bad FIT kernel image format!' after flashing
+		 * chainloader v11/v12).  The final page is padded with 0xFF. */
+		w_total = (u32)((total_write + w_size - 1) / w_size);
+		erase_every = (e_total > 10) ? (e_total / 10) : 1;
+		write_every = (w_total > 20) ? (w_total / 20) : 1;
+
+
+		printf("=== Flash %s: %lu bytes, %u erase blocks (%u KB each), %u pages (%u B each) ===\n",
+		       mtd_dev, total_erase, e_total, (unsigned)(e_size / 1024), w_total, (unsigned)w_size);
+
+		/* Erase block by block with progress */
+		t0 = get_timer(0);
+		e_done = 0;
+		for (blk = 0; blk < e_total; blk++) {
+			ei.mtd = mtd;
+			ei.addr = mtdaddr + (unsigned long)blk * e_size;
+			ei.len = e_size;
+			m = mtd_erase(mtd, &ei);
+			if (m) {
+				printf("mtd erase FAIL at block %u/%u (0x%lx)\n", blk, e_total, ei.addr);
+				return -1;
+			}
+			e_done++;
+			if ((e_done % erase_every) == 0 || e_done == e_total) {
+				printf("  erase %u/%u blocks (%u%%) %u ms\n",
+				       e_done, e_total, (unsigned)(e_done * 100 / e_total), (u32)get_timer(t0));
+			}
+		}
+		printf("mtd erase: %u/%u blocks OK\n", e_done, e_total);
+
+		/* Write page by page with progress */
+		t0 = get_timer(0);
+		w_done = 0;
+		for (blk = 0; blk < w_total; blk++) {
+			waddr = mtdaddr + (unsigned long)blk * w_size;
+			wlen = w_size;
+			{
+				char *src = (char *)memaddr + (unsigned long)blk * w_size;
+				unsigned long page_off = (unsigned long)blk * w_size;
+				if (page_off + w_size > total_write) {
+					size_t valid = (size_t)(total_write - page_off);
+					memset(ff_buf, 0xff, sizeof(ff_buf));
+					memcpy(ff_buf, src, valid);
+					src = ff_buf;
+				}
+				m = mtd_write(mtd, waddr, wlen, &ret_len, src);
+			}
+			if (m) {
+				printf("mtd write FAIL at page %u/%u (0x%lx)\n", blk, w_total, waddr);
+				return -1;
+			}
+			w_done++;
+			if ((w_done % write_every) == 0 || w_done == w_total) {
+				printf("  write %u/%u pages (%u%%) %u ms\n",
+				       w_done, w_total, (unsigned)(w_done * 100 / w_total), (u32)get_timer(t0));
+			}
+		}
+		printf("mtd write: %u/%u pages OK\n", w_done, w_total);
+
+	/* Tail fill: pad image end -> partition end with 0xFF so the tail is
+	 * clean even if an erase block was not fully erased (bad-block skip,
+	 * partial erase). Only runs when the image is smaller than the
+	 * partition (kernel/rootfs/data/mainimg all benefit). */
+	if (total_write < total_erase) {
+		ulong tail_off = mtdaddr + (unsigned long)w_total * w_size;
+		ulong tail_len = (tail_off <= mtdaddr + total_erase) ?
+				(total_erase - (ulong)(w_total * w_size)) : 0;
+		ulong tail_done = 0;
+		printf("  tail fill: 0x%lx + 0x%lx bytes (0xFF)\n", tail_off, tail_len);
+		t0 = get_timer(0);
+		while (tail_len > 0) {
+			size_t wlen = (tail_len > (ulong)w_size) ? (size_t)w_size : (size_t)tail_len;
+			m = mtd_write(mtd, tail_off, wlen, &ret_len, ff_buf);
+			if (m) {
+				printf("tail fill FAIL at 0x%lx\n", tail_off);
+				return -1;
+			}
+			tail_off += wlen;
+			tail_len -= wlen;
+			tail_done += wlen;
+		}
+		printf("  tail fill: %lu bytes OK (%u ms)\n", tail_done, (u32)get_timer(t0));
+	}
+		printf("=== Flash %s done: %u ms total ===\n", mtd_dev, (u32)get_timer(t0));
 	}
 	return 0;
 }
+
 
 #if 0
 static int flash_op_tp(unsigned long addr, unsigned long size, const char* mtd_dev, const char* pBuf)
@@ -791,7 +1088,7 @@ void ecnt_ImageUpgrade(int fw_type)
 int upgrade_firmware_part(const char *part, uint8_t *pFirmwareAddr, uint32_t firmwareLength)
 {
 	int i;
-	static const char *allow[] = {"bootloader", "chainloader", "kernel", "rootfs", "data", "reserve", "bosa", "ri", "rootfs_data", NULL};
+	static const char *allow[] = {"bootloader", "chainloader", "kernel", "rootfs", "data", "mainimg", "reserve", "bosa", "ri", "rootfs_data", NULL};
 	int allowed = 0;
 
 	if ((NULL == pFirmwareAddr) || (0 == firmwareLength) || (NULL == part))

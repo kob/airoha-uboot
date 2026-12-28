@@ -10,6 +10,7 @@ obj-y += unix/unix.o unix/clock-arch.o
 
 obj-y +=  apps/webserver/httpd.o apps/webserver/http-strings.o \
 	   apps/webserver/httpd-fs.o apps/webserver/httpd-cgi.o
+obj-y += apps/telnetd/telnetd.o
 
 obj-y +=  uip/uip.o uip/uip_arp.o uip/uiplib.o uip/psock.o uip/timer.o \
 	   uip/uip-neighbor.o

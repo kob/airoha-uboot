@@ -147,11 +147,14 @@ CONFIG_SPL_GPIO=y
 CONFIG_OF_EMBED=y
 CONFIG_OF_LIST="an7581-xg040-md"
 CONFIG_USE_BOOTCOMMAND=y
-CONFIG_BOOTCOMMAND="mtd read kernel 0x81800000 0 0x600000 && bootm 0x81802100"
+CONFIG_BOOTCOMMAND="setenv bootargs root=/dev/mtdblock4 ro console=ttyS0,115200n8 earlycon init=/sbin/init onu_type=32 serdes_pon=00 serdes_ethernet=12 serdes_wifi1=05 serdes_wifi2=05 serdes_usb1=00 serdes_usb2=02 qdma_init=20b9; mtd read kernel 0x81800000 0 0x600000 && bootm 0x81802100"
 CONFIG_CMD_NET=y
 CONFIG_CMD_TFTPBOOT=y
 # web recovery (uIP httpd) - selects OPEN_IMAGE
 CONFIG_UIP_FWUPGRADE=y
+CONFIG_CONSOLE_RECORD=y
+CONFIG_CONSOLE_RECORD_OUT_SIZE=0x2000
+CONFIG_CONSOLE_RECORD_OUT_SIZE_F=0x2000
 CONFIG_POSITION_INDEPENDENT=y
 # partition naming used by upgrade_firmware()
 CONFIG_SYS_TCLINUX_PARTITION_NAME="kernel"

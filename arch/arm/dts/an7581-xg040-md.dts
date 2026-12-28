@@ -678,7 +678,9 @@
 			#address-cells = <2>;
 			#size-cells = <2>;
 
-			/* MD v4 chainloader 6-partition raw layout (2026-11-30, user table) */
+			/* MD v4 chainloader 6-partition raw layout (2026-11-30, user table)
+			 * data size 0xbbe0000 ends at 0xeba0000: the trailing area is the
+			 * BMT reserved pool and MUST stay out of the data partition. */
 			partition@0 {
 				label = "bootloader";
 				reg = <0x0 0x0 0x0 0x80000>;
@@ -701,11 +703,14 @@
 			};
 			partition@2fc0000 {
 				label = "data";
-				reg = <0x0 0x2fc0000 0x0 0xbbe0000>;
+				reg = <0x0 0x2fc0000 0x0 0xbae0000>;
 			};
-			partition@eba0000 {
-				label = "all_flash";
-				reg = <0x0 0x0 0x0 0xeba0000>;
+			/* Overlapping view covering kernel + rootfs (0x1c0000..0x3000000),
+			 * matches kernel DTB mainimg@1c0000 so Web flasher can write one
+			 * combined 46MB mainimg image. */
+			mainimg@1c0000 {
+				label = "mainimg";
+				reg = <0x0 0x1c0000 0x0 0x2e00000>;
 			};
 		};
 	};

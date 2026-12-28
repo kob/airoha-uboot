@@ -498,7 +498,9 @@ void uip_log(char *msg);
  \code
 
 void httpd_appcall(void);
-#define UIP_APPCALL     httpd_appcall
+void telnetd_appcall(void);
+void uip_app_dispatch(void);
+#define UIP_APPCALL     uip_app_dispatch
 
 struct httpd_state {
   u8_t state;

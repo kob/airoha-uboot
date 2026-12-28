@@ -25,6 +25,16 @@
 
 DECLARE_GLOBAL_DATA_PTR;
 
+/* 2026-12-21: capture printf() output during web firmware flash so the
+ * result page can show the real erase/write log (upfile start, upgrade_part,
+ * mtd erase, nand sparse write/verify, mtd write OK, done). */
+#define FLASH_LOG_CAP 4096
+char flash_log_buf[FLASH_LOG_CAP + 1];
+unsigned int flash_log_len;
+int flash_log_capture;
+void flash_log_reset(void) { flash_log_len = 0; flash_log_capture = 1; }
+void flash_log_stop(void)  { flash_log_capture = 0; }
+
 static int on_console(const char *name, const char *value, enum env_op op,
 	int flags)
 {
@@ -690,6 +700,9 @@ void putc(const char c)
 	if (!gd)
 		return;
 
+	if (flash_log_capture && flash_log_len < FLASH_LOG_CAP)
+		flash_log_buf[flash_log_len++] = c;
+
 	console_record_putc(c);
 
 	/* sandbox can send characters to stdout before it has a console */
@@ -728,6 +741,11 @@ void putc(const char c)
 
 void puts(const char *s)
 {
+	if (flash_log_capture) {
+		const char *p = s;
+		while (*p && flash_log_len < FLASH_LOG_CAP)
+			flash_log_buf[flash_log_len++] = *p++;
+	}
 	if (!gd)
 		return;
 

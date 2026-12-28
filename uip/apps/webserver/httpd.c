@@ -70,6 +70,7 @@
 #define STATE_UPFILE  2
 #define STATE_FINUP   3
 #define STATE_ENDPOST 4
+#define STATE_FLASHING 5
 #endif /*CONFIG_OPEN_IMAGE*/
 
 #define ISO_nl      0x0a
@@ -95,6 +96,10 @@ char content_boundary[80]; /* winfred: length should be the same as inputbuf */
 
 extern int upgrade_firmware(uint8_t *pFirmwareAddr, uint32_t firmwareLength);
 extern int upgrade_firmware_part(const char *part, uint8_t *pFirmwareAddr, uint32_t firmwareLength);
+extern void flash_log_reset(void);
+extern void flash_log_stop(void);
+extern char flash_log_buf[];
+extern unsigned int flash_log_len;
 
 struct upfile_info
 {
@@ -105,12 +110,51 @@ struct upfile_info
 	unsigned int upfile_count;
 	unsigned int upfile_boundary_len;
 	char upfile_boundary[128];
-	char part_name[32];   /* v3: target partition from ?part= query */
 };
 
 static struct upfile_info g_uinfo;
 static char eol2[5] = { 0x0d, 0x0a, 0x0d, 0x0a, 0x00 };
 static int g_update_retval = -1;
+
+/* 2026-12-21: dynamically rendered upgrade result page carrying flash log */
+static char g_dyn_html[16384];
+static char *g_dyn_end;
+static int  g_dyn_len;
+static int  g_dyn_result;
+
+static void flash_escape(const char *src, unsigned int len, char **dst)
+{
+	unsigned int i;
+	char *p = *dst;
+	for (i = 0; i < len; i++) {
+		char ch = src[i];
+		if (p + 6 >= g_dyn_end) break;
+		if (ch == '\r') continue;
+		if (ch == '\n') { *p++='<'; *p++='b'; *p++='r'; *p++='>'; continue; }
+		if (ch == '<') { *p++='&'; *p++='l'; *p++='t'; *p++=';'; continue; }
+		if (ch == '>') { *p++='&'; *p++='g'; *p++='t'; *p++=';'; continue; }
+		if (ch == '&') { *p++='&'; *p++='a'; *p++='m'; *p++='p'; *p++=';'; continue; }
+		*p++ = ch;
+	}
+	*dst = p;
+}
+
+static void build_dyn_result(int ok, const char *part)
+{
+	char *p = g_dyn_html;
+	g_dyn_end = g_dyn_html + sizeof(g_dyn_html) - 200; /* footer is 147B + margin */
+	p += sprintf(p, "<!DOCTYPE HTML><html><head><meta charset=\"utf-8\">"
+		"<title>Upgrade %s</title><link rel=\"stylesheet\" href=\"style.css\">"
+		"</head><body><div id=\"m\"><h1%s>%s</h1>"
+		"<p>Target partition: %s</p><pre style=\"text-align:left;font-size:12px\">",
+		ok ? "Success" : "Failed", ok ? "" : " class=\"red\"",
+		ok ? "Successful Upgrade" : "Upgrade Failed",
+		(part && part[0]) ? part : "firmware(default)");
+	flash_escape(flash_log_buf, flash_log_len, &p);
+	p += sprintf(p, "</pre><p>Please manually reboot the device and close this webpage.</p></div></body></html>");
+	g_dyn_len = (int)(p - g_dyn_html);
+	g_dyn_result = 1;
+}
 
 
 static int atoi(const char *s)
@@ -277,8 +321,15 @@ PT_THREAD(handle_output(struct httpd_state *s))
  
 //printf("	handle_output()\n"); 
   PT_BEGIN(&s->outputpt);
- 
-  if(strncmp(s->filename, http_upload_cgi, sizeof(http_upload_cgi)) == 0) {
+
+  if (g_dyn_result) {
+    g_dyn_result = 0;
+    s->file.data = g_dyn_html;
+    s->file.len = g_dyn_len;
+    strcpy(s->filename, "/flashlog.html");
+    PT_WAIT_THREAD(&s->outputpt, send_headers(s, http_header_200));
+    PT_WAIT_THREAD(&s->outputpt, send_file(s));
+  } else if(strncmp(s->filename, http_upload_cgi, sizeof(http_upload_cgi)) == 0) {
 	//printf("s->filename = http_upload_cgi\n");
     httpd_fs_open(http_done1_html, &s->file);
     strcpy(s->filename, http_done1_html);
@@ -390,16 +441,16 @@ PT_THREAD(handle_input(struct httpd_state *s))
   {
     char *pq;
     s->inputbuf[PSOCK_DATALEN(&s->sin) - 1] = 0;
-    g_uinfo.part_name[0] = '\0';
+    s->part_name[0] = '\0';
     pq = (char *)strstr(s->inputbuf, "part=");
     if (pq != NULL) {
       int pi = 0;
       pq += 5;
-      while (*pq && *pq != ' ' && *pq != '&' && pi < (int)sizeof(g_uinfo.part_name) - 1) {
-        g_uinfo.part_name[pi++] = *pq++;
+      while (*pq && *pq != ' ' && *pq != '&' && pi < (int)sizeof(s->part_name) - 1) {
+        s->part_name[pi++] = *pq++;
       }
-      g_uinfo.part_name[pi] = '\0';
-      printf("web flash target partition: '%s'\n", g_uinfo.part_name);
+      s->part_name[pi] = '\0';
+      printf("web flash target partition: '%s'\n", s->part_name);
     }
   }
 #endif
@@ -421,7 +472,8 @@ PT_THREAD(handle_input(struct httpd_state *s))
 	  
 	  if (0 == strncmp(&s->inputbuf[0], "/reset", strlen("/reset")))
 	  {
-		  run_command("reset", 0);
+		  printf("WEB RESET requested\n");
+		  do_reset(NULL, 0, 0, NULL);
 	  }
 	  
 	  if (0 == strncmp(&s->inputbuf[0], "/result.html", strlen("/result.html")))
@@ -666,18 +718,50 @@ void handle_upfile(struct httpd_state *s)
 	}
 }
 
+static struct httpd_state *g_flash_s;
+static int g_flash_pending;
+
 void handle_update(struct httpd_state *s)
 {
-	printf("upfile start \n\n\n");
-	
-	char * upfile = (char *)UPFILE_BUFFER_ADDRESS;
+	/* 2026-12-22 logfix5: only arm the flash here and return WITHOUT
+	 * uip_send(), so uIP sends a pure ACK for the last upload packet
+	 * right away. The erase/write then runs from NetLoopHttpd() after
+	 * eth_rx() returns. Previously the whole flash ran inside this
+	 * appcall, so the last packet went un-ACKed for the whole flash
+	 * (minutes on the 197MB 'data' partition); the browser gave up and
+	 * the result/log page never arrived (other partitions were short
+	 * enough to survive). */
+	g_flash_s = s;
+	s->state = STATE_FLASHING;
+	g_flash_pending = 1;
+}
 
-	/* v3: write the partition selected by ?part=; fall back to legacy path. */
-	if (g_uinfo.part_name[0] != '\0')
-		g_update_retval = upgrade_firmware_part(g_uinfo.part_name,
+void httpd_flash_pending(void)
+{
+	struct httpd_state *s = g_flash_s;
+
+	if (!g_flash_pending)
+		return;
+	g_flash_pending = 0;
+	if (!s)
+		return;
+
+	flash_log_reset();
+	printf("upfile start \n\n\n");
+
+	/* 2026-12-21 partfix: per-connection target; NEVER fall back to legacy
+	 * (legacy writes CONFIG_SYS_TCLINUX_PARTITION_NAME = kernel and
+	 * destroyed the kernel when the target was lost). No target -> fail. */
+	if (s->part_name[0] != '\0')
+		g_update_retval = upgrade_firmware_part(s->part_name,
 			(uint8_t *)UPFILE_BUFFER_ADDRESS, g_uinfo.upfile_count);
-	else
-		g_update_retval = upgrade_firmware((uint8_t *)UPFILE_BUFFER_ADDRESS, g_uinfo.upfile_count);
+	else {
+		printf("upgrade: no target partition selected; refusing legacy kernel write\n");
+		g_update_retval = -1;
+	}
+
+	flash_log_stop();
+	build_dyn_result(0 == g_update_retval, s->part_name);
 
 	if (0 == g_update_retval)
 	{
@@ -692,8 +776,7 @@ void handle_update(struct httpd_state *s)
 
 	s->state = STATE_OUTPUT;
 	memset(&g_uinfo, 0, sizeof(struct upfile_info));
-
-	return;
+	g_flash_s = NULL;
 }
 #endif /* CONFIG_OPEN_IMAGE */
 
@@ -709,22 +792,37 @@ handle_connection(struct httpd_state *s)
     handle_upfile(s);
   }
 
-  if (STATE_ENDPOST == s->state)
-  {
-    handle_update(s);
-  }
-
+  /* 2026-12-22 logfix4: FINUP -> ENDPOST -> handle_update() -> handle_output()
+   * all in the SAME round. logfix3 delayed output to a later poll, but no
+   * poll arrives while the peer waits, so every request (even GET /) stalled
+   * and the browser reset the connection.
+   * Last upload packet: state becomes ENDPOST, handle_update() flashes and
+   * sets filename=success/fail + STATE_OUTPUT, so handle_output sends the
+   * dynamic log page instead of done1.html. Normal requests: handle_input()
+   * then handle_output() in the same round as before. */
   if (STATE_FINUP == s->state)
   {
   	s->state = STATE_ENDPOST;
   }
-  else
+
+  if (STATE_ENDPOST == s->state)
   {
-  handle_input(s);
+    handle_update(s);
+    return;   /* logfix5: let uIP ACK now; flash runs in NetLoopHttpd() */
   }
 
-  if((s->state == STATE_OUTPUT)||(s->state == STATE_ENDPOST)) {
+  if (STATE_FLASHING == s->state) {
+    return;   /* flash pending/running: leave this connection alone */
+  }
+
+  if (s->state == STATE_OUTPUT) {
     handle_output(s);
+  }
+  else {
+    handle_input(s);
+    if (s->state == STATE_OUTPUT) {
+      handle_output(s);
+    }
   }
 #else /* CONFIG_OPEN_IMAGE */
   handle_input(s);

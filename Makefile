@@ -944,6 +944,7 @@ ifneq ($(UIP_FWUPGRADE),)
 UBOOTINCLUDE += -I$(srctree)/uip/unix/
 UBOOTINCLUDE += -I$(srctree)/uip/uip/
 UBOOTINCLUDE += -I$(srctree)/uip/apps/webserver
+UBOOTINCLUDE += -I$(srctree)/uip/apps/telnetd
 KBUILD_CFLAGS += -DINCLUDE_UIP_FWUPGRADE
 endif
 
