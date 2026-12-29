@@ -775,6 +775,7 @@ void httpd_flash_pending(void)
 	httpd_fs_open(s->filename, &s->file);
 
 	s->state = STATE_OUTPUT;
+	s->timer = 0;   /* v22: fresh poll budget for the result page */
 	memset(&g_uinfo, 0, sizeof(struct upfile_info));
 	g_flash_s = NULL;
 }
@@ -856,7 +857,15 @@ httpd_appcall(void)
 	//printf("s != NULL\n");
     if(uip_poll()) {
       ++s->timer;
-      if(s->timer >= 20) {
+      /* v22: while the dynamic result page is being pushed out (up to
+       * 16KB = many MSS chunks), do not abort the connection after the
+       * old 20-poll (10s) limit; allow 120 polls (60s) so the browser
+       * always receives the full flash result/log after flashing. */
+      if(s->state == STATE_OUTPUT) {
+	if(s->timer >= 120) {
+	  uip_abort();
+	}
+      } else if(s->timer >= 20) {
 	uip_abort();
       }
     } else {
