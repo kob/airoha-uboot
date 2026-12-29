@@ -1789,14 +1789,23 @@ void NetSendHttpd(void)
 
 void NetReceiveHttpd(volatile uchar *inpkt, int len)
 {
+	int i = 0;
+
+	/* v21: uip_buf is UIP_BUFSIZE+2 (1520) but PKTSIZE can be 1522;
+	 * drop runt/oversize frames and malformed IPv4 headers before
+	 * touching uip_buf, also silences uIP_LOG spam on non-0x45 frames. */
+	if (len < 14 || len > UIP_BUFSIZE)
+		return;
+
 	memcpy(uip_buf, (const void *)inpkt, len);
 	uip_len = len;
-	int i = 0;
 
 	if (uip_len > 0)
 	{
 		if (BUF->type == htons(UIP_ETHTYPE_IP))
 		{
+			if (uip_len < 34 || uip_buf[UIP_LLH_LEN] != 0x45)
+				return;
 			uip_arp_ipin();
 			uip_input();
 
